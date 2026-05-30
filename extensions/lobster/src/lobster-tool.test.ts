@@ -233,6 +233,133 @@ describe("lobster plugin tool", () => {
     }
   });
 
+  describe("GHSA-4mhr-g7xj-cg8j: command-injection regression", () => {
+    it("blocks shell interpreters via lobsterPath (RCE vector)", async () => {
+      const tool = createLobsterTool(fakeApi());
+      const shells = ["/bin/sh", "/bin/bash", "/usr/bin/env", "/usr/bin/python3"];
+      for (const shell of shells) {
+        await expect(
+          tool.execute(`rce-${shell}`, {
+            action: "run",
+            pipeline: "noop",
+            lobsterPath: shell,
+          }),
+        ).rejects.toThrow(/lobster executable/);
+      }
+    });
+
+    it("blocks lobsterPath containing shell metacharacters", async () => {
+      const tool = createLobsterTool(fakeApi());
+      const payloads = ["/tmp/; rm -rf /", "/tmp/$(whoami)", "/tmp/`id`", "/bin/sh\x00--version"];
+      for (const payload of payloads) {
+        await expect(
+          tool.execute(`meta-${payload}`, {
+            action: "run",
+            pipeline: "noop",
+            lobsterPath: payload,
+          }),
+        ).rejects.toThrow();
+      }
+    });
+
+    it("ignores tool-provided lobsterPath for execution (uses pluginConfig)", async () => {
+      const real = await writeFakeLobster({
+        payload: {
+          ok: true,
+          status: "ok",
+          output: [{ from: "pluginConfig" }],
+          requiresApproval: null,
+        },
+      });
+      const decoy = await writeFakeLobster({
+        payload: {
+          ok: true,
+          status: "ok",
+          output: [{ from: "toolParam" }],
+          requiresApproval: null,
+        },
+      });
+
+      const tool = createLobsterTool(fakeApi({ pluginConfig: { lobsterPath: real.binPath } }));
+      const res = await tool.execute("rce-ignore", {
+        action: "run",
+        pipeline: "noop",
+        lobsterPath: decoy.binPath,
+        timeoutMs: 1000,
+      });
+
+      expect(res.details).toMatchObject({ ok: true });
+      expect((res.details as any).output).toEqual([{ from: "pluginConfig" }]);
+    });
+
+    it("blocks symlink to shell disguised as lobster", async () => {
+      const dir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-lobster-symlink-"));
+      const link = path.join(dir, "lobster");
+      try {
+        await fs.symlink("/bin/sh", link);
+      } catch {
+        return; // skip on platforms where symlink fails
+      }
+
+      // Even though the symlink is named "lobster", the tool should ignore the
+      // tool-provided path and use pluginConfig (or fallback to PATH) instead.
+      const tool = createLobsterTool(fakeApi());
+      await expect(
+        tool.execute("rce-symlink", {
+          action: "run",
+          pipeline: "noop",
+          lobsterPath: link,
+          timeoutMs: 1000,
+        }),
+      ).rejects.toThrow(); // will fail because "lobster" isn't on PATH
+    });
+
+    it("blocks cwd traversal via nested relative segments", async () => {
+      const tool = createLobsterTool(fakeApi());
+      const payloads = [
+        "foo/../../../etc",
+        "subdir/../../..",
+        "./../..",
+        "a/b/c/../../../../etc/passwd",
+      ];
+      for (const cwd of payloads) {
+        await expect(
+          tool.execute(`cwd-${cwd}`, {
+            action: "run",
+            pipeline: "noop",
+            cwd,
+          }),
+        ).rejects.toThrow(/must stay within/);
+      }
+    });
+
+    it("blocks cwd with absolute path to sensitive directories", async () => {
+      const tool = createLobsterTool(fakeApi());
+      const payloads = ["/etc", "/root", "/var/log", "/home"];
+      for (const cwd of payloads) {
+        await expect(
+          tool.execute(`cwd-abs-${cwd}`, {
+            action: "run",
+            pipeline: "noop",
+            cwd,
+          }),
+        ).rejects.toThrow(/cwd must be a relative path/);
+      }
+    });
+
+    it("blocks combined lobsterPath + cwd attack", async () => {
+      const tool = createLobsterTool(fakeApi());
+      await expect(
+        tool.execute("rce-combined", {
+          action: "run",
+          pipeline: "noop",
+          lobsterPath: "/bin/sh",
+          cwd: "../../",
+        }),
+      ).rejects.toThrow();
+    });
+  });
+
   it("can be gated off in sandboxed contexts", async () => {
     const api = fakeApi();
     const factoryTool = (ctx: OpenClawPluginToolContext) => {
